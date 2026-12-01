@@ -432,6 +432,21 @@ DTYPE_BYTES = {
 }
 
 
+def vram_fix_hint(params: int, bytes_per_param: float) -> str:
+    """Suggestions for a job whose memory estimate exceeds the node's VRAM."""
+    options = []
+    weight_savings = params * (bytes_per_param - DTYPE_BYTES["4bit"])
+    if weight_savings > 0:
+        # Only suggest QLoRA when the job isn't already 4-bit.
+        options.append(f"Use 4-bit QLoRA:  saves ~{gib(weight_savings)} on weights alone")
+    options += [
+        "Reduce batch size or sequence length (activations are proportional)",
+        "Enable gradient checkpointing (trades compute for activation memory)",
+        "Request more GPUs or use a smaller base model",
+    ]
+    return "Options to reduce VRAM:\n" + "\n".join(f"  - {o}" for o in options)
+
+
 def probe_memory_budget(section: Section, model_size_str: str,
                         dtype: str, training: bool):
     params = parse_size(model_size_str)
@@ -537,12 +552,7 @@ def probe_memory_budget(section: Section, model_size_str: str,
                     f"Estimated {gib(total_bytes)} EXCEEDS available VRAM "
                     f"{gib(total_vram)} by {gib(-headroom)}"
                 ),
-                fix     = textwrap.dedent(f"""\
-                    Options to reduce VRAM:
-                      - Use 4-bit QLoRA:  saves ~{gib(params * (bpp - 0.5)):.1f} on weights alone
-                      - Reduce batch size or sequence length (activations are proportional)
-                      - Enable gradient checkpointing (trades compute for activation memory)
-                      - Request more GPUs or use a smaller base model"""),
+                fix     = vram_fix_hint(params, bpp),
             )
 
         # Per-GPU breakdown if model doesn't fit on one
