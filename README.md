@@ -7,7 +7,7 @@ on your laptop instead of after an hour in the queue.
 | Tool | Runs on | What it catches |
 |---|---|---|
 | `firing_pin.py` | anywhere, reads your script | Fine-tuning mistakes in the training code itself (FP32 loads, missing QLoRA setup, dtype conflicts, …) |
-| `firing_pin_launch.py` | anywhere, reads your job file | Multi-node launch mistakes: world size, rank and GPU-count mismatches between `#SBATCH` and `torchrun` |
+| `firing_pin_launch.py` | anywhere, reads your job file | Multi-node launch mistakes: world size, rank and GPU-count mismatches between the scheduler (`#SBATCH`, or a Kubernetes Job) and `torchrun` |
 | `firing_pin_env.py` | the GPU node | Broken CUDA/PyTorch installs, missing packages, SLURM GPU mismatches, models that won't fit in VRAM |
 | `firing_pin_nccl.py` | every rank of the job | Nodes that can't reach each other: one real all-reduce across all ranks, with a timeout instead of a hang |
 
@@ -46,6 +46,7 @@ magics stripped) with `ast` and never runs it.
 
 ```
 ./firing_pin_launch.py job.sbatch
+./firing_pin_launch.py job.yaml        # Kubernetes Job or Kubeflow PyTorchJob
 ./firing_pin_launch.py job.sbatch --json
 ```
 
@@ -65,12 +66,32 @@ that it works out how many nodes, processes and GPUs the job really gets.
 | FPL006 | error | Multi-node job with no rendezvous endpoint, or with `--standalone` |
 | FPL007 | error | Constant `--node_rank` on a multi-node job |
 | FPL009 | warning | Deprecated `torch.distributed.launch` |
+| FPK001 | error | Multi-pod Job that isn't `completionMode: Indexed`, or whose `completions` and `parallelism` differ |
+| FPK002 | error / warning | Indexed Job pods can't resolve each other: no `subdomain`, the Service isn't headless, or it isn't in the file |
+| FPK003 | error | PyTorchJob Master and Worker ask for different GPU counts |
 
-`examples/` has a broken two-node script and its fixed version:
+### Kubernetes (Nautilus and other clusters)
+
+YAML manifests go through the same checks, with each pod counted as a node and
+its `nvidia.com/gpu` limit as the GPUs per node. Firing Pin reads:
+
+- `batch/v1` Jobs (Indexed Jobs for multi-node): pod count from `parallelism`, the container's `env`, and its `command` / `args`,
+  including `$(VAR)` substitution and `bash -c` scripts. Env vars set with
+  `valueFrom` (like the job completion index) count as per-pod values.
+- Kubeflow `PyTorchJob`s, where the training operator supplies the rendezvous,
+  `--nnodes` and `nprocPerNode`.
+
+Multi-document files are fine; a headless Service in the same file is matched to
+the Job's `subdomain`. It reads the manifest only and doesn't contact the
+cluster. Needs PyYAML.
+
+`examples/` has broken and fixed versions of a two-node job for each scheduler:
 
 ```
 ./firing_pin_launch.py examples/multinode_broken.sbatch   # 6 errors
 ./firing_pin_launch.py examples/multinode_good.sbatch     # clean
+./firing_pin_launch.py examples/indexed_job_broken.yaml   # 5 errors
+./firing_pin_launch.py examples/indexed_job_good.yaml     # clean
 ```
 
 ## Node probe
@@ -127,6 +148,8 @@ test suite exercises it.
 - The launch checker reads the job file, not the cluster. It can't tell
   whether a partition really has the GPUs you asked for, and values it can't
   resolve (say `--nnodes=$(my_script)`) are reported rather than guessed.
+  Kubernetes line numbers are found by text search and can point at the
+  wrong line in files with several similar workloads.
 - The linter is heuristic. Several rules match on source text, so a rule can
   fire on a comment or miss a pattern spread across modules.
 - The collective test is tested on CPU with gloo across local processes. The

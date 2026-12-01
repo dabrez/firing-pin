@@ -1,0 +1,41 @@
+# Two-pod torchrun job as a plain Kubernetes Indexed Job (works on Nautilus/NRP).
+apiVersion: v1
+kind: Service
+metadata:
+  name: llama-ft
+spec:
+  clusterIP: None
+  selector:
+    job-name: llama-ft
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: llama-ft
+spec:
+  completionMode: Indexed
+  completions: 2
+  parallelism: 2
+  template:
+    spec:
+      subdomain: llama-ft
+      restartPolicy: Never
+      containers:
+        - name: trainer
+          image: pytorch/pytorch:latest
+          env:
+            - name: NODE_RANK
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.annotations['batch.kubernetes.io/job-completion-index']
+          command: ["bash", "-c"]
+          args:
+            - |
+              torchrun --nnodes=2 --nproc_per_node=2 --node_rank=$NODE_RANK \
+                --master_addr=llama-ft-0.llama-ft --master_port=29500 \
+                train.py
+          resources:
+            limits:
+              nvidia.com/gpu: 2
+            requests:
+              nvidia.com/gpu: 2

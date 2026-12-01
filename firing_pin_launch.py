@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """
 Firing Pin — Launch Config Validator
-Reads a SLURM batch script and the torchrun / srun lines inside it, works out
-the world size the job will actually get, and flags rank and GPU-count
-mismatches before you submit.
+Reads a SLURM batch script or a Kubernetes manifest and the torchrun / srun
+lines inside it, works out the world size the job will actually get, and flags
+rank and GPU-count mismatches before you submit.
 
 Usage:
     ./firing_pin_launch.py job.sbatch
+    ./firing_pin_launch.py job.yaml          # Kubernetes Job or Kubeflow PyTorchJob
     ./firing_pin_launch.py job.sbatch --json
 """
 
@@ -29,6 +30,7 @@ from firing_pin import CheckResult, format_json, format_terminal
 # ---------------------------------------------------------------------------
 
 LAUNCHER_MODULES = {"torch.distributed.run", "torch.distributed.launch"}
+SHELLS = {"bash", "sh", "zsh", "dash"}
 
 # torchrun options that take no value. Everything else written as
 # "--opt value" consumes the next token.
@@ -50,6 +52,7 @@ class Launcher:
 class LaunchSpec:
     """Resources the scheduler will hand the job, plus how it's launched."""
     source:         str             # "slurm" | "k8s"
+    name:           str = ""        # k8s: Kind/name
     nodes:          Optional[int] = None
     ntasks:         Optional[int] = None
     tasks_per_node: Optional[int] = None
@@ -60,6 +63,8 @@ class LaunchSpec:
     # Rendezvous info supplied by the platform itself (e.g. PyTorchJob
     # operator) rather than by the launch command.
     platform_rendezvous: bool = False
+    # Findings the parser makes itself (k8s structure), as kwargs for CheckResult.add
+    findings:       list[dict] = field(default_factory=list)
 
 
 # ---------------------------------------------------------------------------
@@ -273,8 +278,15 @@ def parse_slurm_script(text: str) -> LaunchSpec:
         gpn = per_task * spec.tasks_per_node if per_task else None
     spec.gpus_per_node = gpn
 
-    variables = _slurm_env(spec)
+    scan_script(lines, _slurm_env(spec), spec)
+    return spec
+
+
+def scan_script(lines: list[tuple[int, str]], variables: dict[str, str], spec: LaunchSpec,
+                line_override: Optional[int] = None):
+    """Walk shell lines, tracking assignments and collecting launch commands."""
     for lineno, line in lines:
+        lineno = line_override or lineno
         stripped = line.strip()
         if not stripped or stripped.startswith("#"):
             continue
@@ -292,7 +304,6 @@ def parse_slurm_script(text: str) -> LaunchSpec:
             launcher = parse_launch_command(cmd, lineno)
             if launcher:
                 spec.launchers.append(launcher)
-    return spec
 
 
 # ---------------------------------------------------------------------------
@@ -328,7 +339,7 @@ def parse_launch_command(cmd: list[str], lineno: int) -> Optional[Launcher]:
         srun_opts, end = parse_slurm_opts(rest[1:])
         rest = rest[1 + end:]
     # srun bash -c "torchrun ...": look inside the quoted command.
-    if len(rest) >= 3 and Path(rest[0]).name in ("bash", "sh") and rest[1] == "-c":
+    if len(rest) >= 3 and Path(rest[0]).name in SHELLS and rest[1] == "-c":
         for inner in split_commands(rest[2]):
             launcher = parse_launch_command(inner, lineno)
             if launcher:
@@ -345,9 +356,211 @@ def parse_launch_command(cmd: list[str], lineno: int) -> Optional[Launcher]:
             return Launcher("torchrun", lineno, wrapped, srun_opts,
                             parse_torchrun_opts(rest[i + 2:]),
                             deprecated=rest[i + 1] == "torch.distributed.launch")
-    if wrapped and any(Path(t).name.startswith("python") for t in rest[:1]):
+    if wrapped and rest and Path(rest[0]).name.startswith("python"):
         return Launcher("srun", lineno, True, srun_opts)
     return None
+
+
+# ---------------------------------------------------------------------------
+# Kubernetes manifest parsing (batch/v1 Job, Kubeflow PyTorchJob)
+# ---------------------------------------------------------------------------
+
+_K8S_VAR = re.compile(r"\$\((\w+)\)")
+
+
+def _line_of(text: str, needle: str) -> Optional[int]:
+    """Best-effort line number of the first occurrence of needle."""
+    for n, line in enumerate(text.splitlines(), 1):
+        if needle and needle in line:
+            return n
+    return None
+
+
+def _pod_env(container: dict) -> dict[str, str]:
+    env = {}
+    for item in container.get("env") or []:
+        name = item.get("name")
+        if not name:
+            continue
+        # valueFrom (fieldRef, the job-completion-index annotation, ...) differs per pod.
+        env[name] = str(item["value"]) if "value" in item else PER_PROCESS
+    return env
+
+
+def _gpu_limit(container: dict) -> Optional[int]:
+    resources = container.get("resources") or {}
+    for key in ("limits", "requests"):
+        val = (resources.get(key) or {}).get("nvidia.com/gpu")
+        if val is not None:
+            return as_int(str(val))
+    return None
+
+
+def _scan_container(container: dict, spec: LaunchSpec, text: str):
+    """Fill env, GPU count and launchers from the container that launches training."""
+    env = _pod_env(container)
+    spec.env.update(env)
+    for k in env:
+        spec.env_lines[k] = _line_of(text, f"name: {k}")
+    spec.gpus_per_node = _gpu_limit(container)
+
+    # Kubernetes itself expands $(VAR) in command/args from the container env.
+    tokens = [_K8S_VAR.sub(lambda m: env.get(m.group(1), m.group(0)), str(t))
+              for t in (container.get("command") or []) + (container.get("args") or [])]
+    if not tokens:
+        return
+    variables = {name: PER_PROCESS for name in PER_PROCESS_VARS}
+    variables.update(env)
+    line = _line_of(text, "torchrun") or _line_of(text, "torch.distributed") \
+        or _line_of(text, "command:")
+    if Path(tokens[0]).name in SHELLS and "-c" in tokens:
+        script = tokens[tokens.index("-c") + 1] if tokens.index("-c") + 1 < len(tokens) else ""
+        scan_script(logical_lines(script), variables, spec, line_override=line)
+    else:
+        for cmd in split_commands(expand(shlex.join(tokens), variables)):
+            launcher = parse_launch_command(cmd, line)
+            if launcher:
+                spec.launchers.append(launcher)
+
+
+def _launch_container(pod_spec: dict) -> Optional[dict]:
+    containers = pod_spec.get("containers") or []
+    for c in containers:
+        joined = " ".join(map(str, (c.get("command") or []) + (c.get("args") or [])))
+        if "torchrun" in joined or "torch.distributed" in joined:
+            return c
+    gpu = [c for c in containers if _gpu_limit(c)]
+    return (gpu or containers or [None])[0]
+
+
+def _parse_job(doc: dict, services: dict, text: str) -> LaunchSpec:
+    name = doc.get("metadata", {}).get("name", "<unnamed>")
+    spec = LaunchSpec(source="k8s", name=f"Job/{name}")
+    job = doc.get("spec") or {}
+    pod_spec = (job.get("template") or {}).get("spec") or {}
+    parallelism = as_int(str(job.get("parallelism", 1)))
+    completions = as_int(str(job.get("completions", parallelism)))
+    indexed = job.get("completionMode") == "Indexed"
+    spec.nodes = parallelism
+    spec.tasks_per_node = 1
+    line = _line_of(text, f"name: {name}")
+
+    container = _launch_container(pod_spec)
+    if container:
+        _scan_container(container, spec, text)
+
+    if parallelism and parallelism > 1:
+        if not indexed:
+            spec.findings.append(dict(
+                rule_id="FPK001", severity="ERROR", line=_line_of(text, "parallelism") or line,
+                title=f"{parallelism}-pod Job without completionMode: Indexed",
+                problem=("Non-indexed Job pods get random names and no index, so there's no "
+                         "stable address for rank 0 and no way to derive a node rank."),
+                fix=textwrap.dedent("""\
+                    spec:
+                      completionMode: Indexed
+                      completions: N
+                      parallelism: N
+                      template:
+                        spec:
+                          subdomain: <headless-service-name>"""),
+            ))
+        elif completions != parallelism:
+            spec.findings.append(dict(
+                rule_id="FPK001", severity="ERROR", line=_line_of(text, "completions") or line,
+                title=f"completions={completions} but parallelism={parallelism}",
+                problem=("Only `parallelism` pods run at once, so a rendezvous that waits for "
+                         "every index never completes (or extra indexes run later, alone)."),
+                fix="Set completions and parallelism to the same node count.",
+            ))
+        if indexed:
+            subdomain = pod_spec.get("subdomain")
+            svc = services.get(subdomain) if subdomain else None
+            if not subdomain:
+                spec.findings.append(dict(
+                    rule_id="FPK002", severity="ERROR", line=line,
+                    title="Indexed Job pods have no subdomain, so they can't resolve each other",
+                    problem=(f"Pods get hostnames like {name}-0, but without "
+                             "spec.template.spec.subdomain and a matching headless Service "
+                             "there's no DNS name for rank 0's pod."),
+                    fix=textwrap.dedent(f"""\
+                        Add subdomain: {name} to the pod spec and a headless Service:
+
+                            apiVersion: v1
+                            kind: Service
+                            metadata:
+                              name: {name}
+                            spec:
+                              clusterIP: None
+                              selector:
+                                job-name: {name}"""),
+                ))
+            elif svc is not None and svc.get("clusterIP") != "None":
+                spec.findings.append(dict(
+                    rule_id="FPK002", severity="ERROR", line=_line_of(text, f"name: {subdomain}"),
+                    title=f"Service {subdomain} isn't headless",
+                    problem="Pod DNS names (<pod>.<subdomain>) only exist for a headless Service.",
+                    fix="Set clusterIP: None on the Service.",
+                ))
+            elif svc is None:
+                spec.findings.append(dict(
+                    rule_id="FPK002", severity="WARNING", line=line,
+                    title=f"No headless Service named {subdomain} in this file",
+                    problem="Pod DNS names need it. Fine if you create it separately.",
+                    fix=f"kubectl get svc {subdomain}   # should show CLUSTER-IP None",
+                ))
+    return spec
+
+
+def _parse_pytorchjob(doc: dict, text: str) -> LaunchSpec:
+    name = doc.get("metadata", {}).get("name", "<unnamed>")
+    spec = LaunchSpec(source="k8s", name=f"PyTorchJob/{name}", platform_rendezvous=True)
+    job = doc.get("spec") or {}
+    replicas = job.get("pytorchReplicaSpecs") or {}
+    spec.nodes = sum(as_int(str(r.get("replicas", 1))) or 0 for r in replicas.values())
+    spec.tasks_per_node = 1
+
+    gpu_counts = {}
+    for role, r in replicas.items():
+        pod_spec = (r.get("template") or {}).get("spec") or {}
+        container = _launch_container(pod_spec)
+        gpu_counts[role] = _gpu_limit(container) if container else None
+        if role in ("Master", "Worker") and container and not spec.launchers:
+            _scan_container(container, spec, text)
+    if len(set(gpu_counts.values())) > 1:
+        detail = ", ".join(f"{role}: {n}" for role, n in gpu_counts.items())
+        spec.findings.append(dict(
+            rule_id="FPK003", severity="ERROR", line=_line_of(text, "pytorchReplicaSpecs"),
+            title="Replicas ask for different GPU counts",
+            problem=(f"{detail}. Every node must run the same number of ranks, "
+                     "or torchrun's world size is wrong on some of them."),
+            fix="Give Master and Worker the same nvidia.com/gpu limit.",
+        ))
+    # The training operator passes nproc to torchrun via spec.nprocPerNode.
+    nproc = job.get("nprocPerNode")
+    for launcher in spec.launchers:
+        if nproc is not None and "nproc_per_node" not in launcher.opts:
+            launcher.opts["nproc_per_node"] = str(nproc)
+        # It also sets --nnodes from the replica count (PET_NNODES).
+        launcher.opts.setdefault("nnodes", str(spec.nodes))
+    return spec
+
+
+def parse_k8s_manifest(text: str) -> list[LaunchSpec]:
+    try:
+        import yaml
+    except ImportError:
+        raise SystemExit("Error: reading Kubernetes manifests needs PyYAML (pip install pyyaml).")
+    docs = [d for d in yaml.safe_load_all(text) if isinstance(d, dict)]
+    services = {d.get("metadata", {}).get("name"): d.get("spec") or {}
+                for d in docs if d.get("kind") == "Service"}
+    specs = []
+    for doc in docs:
+        if doc.get("kind") == "Job":
+            specs.append(_parse_job(doc, services, text))
+        elif doc.get("kind") == "PyTorchJob":
+            specs.append(_parse_pytorchjob(doc, text))
+    return specs
 
 
 # ---------------------------------------------------------------------------
@@ -369,8 +582,25 @@ def _nproc(value: Optional[str], gpus: Optional[int]) -> Optional[int]:
     return as_int(value) if value is not None else 1
 
 
+NODE_INDEX_VAR = {"slurm": "SLURM_NODEID", "k8s": "JOB_COMPLETION_INDEX"}
+
+FIX_ENDPOINT = {
+    "slurm": textwrap.dedent("""\
+        export MASTER_ADDR=$(scontrol show hostnames $SLURM_JOB_NODELIST | head -n 1)
+        srun torchrun --nnodes=$SLURM_NNODES --nproc_per_node=gpu \\
+            --rdzv_backend=c10d --rdzv_endpoint=$MASTER_ADDR:29500 train.py"""),
+    "k8s": textwrap.dedent("""\
+        Point every pod at index 0 through the Job's headless Service:
+
+            torchrun --nnodes=N --nproc_per_node=gpu --rdzv_backend=c10d \\
+                --rdzv_endpoint=<job>-0.<subdomain>:29500 train.py"""),
+}
+
+
 def check_launch(spec: LaunchSpec) -> CheckResult:
     result = CheckResult()
+    for finding in spec.findings:
+        result.add(**finding)
     if not spec.launchers:
         result.add(
             rule_id="FPL000", severity="WARNING", line=None,
@@ -430,7 +660,7 @@ def _check_launcher(spec: LaunchSpec, launcher: Launcher, result: CheckResult) -
             rule_id="FPL001", severity="WARNING", line=line,
             title=f"Can't resolve --nnodes={opts.get('nnodes')}",
             problem="The value isn't a number or a SLURM variable Firing Pin can resolve.",
-            fix=f"Use --nnodes=$SLURM_NNODES (the job has {nodes} node(s)).",
+            fix=f"Use a literal or $SLURM_NNODES (the job has {nodes} node(s)).",
         )
     elif nodes and nnodes and not nnodes[0] <= nodes <= nnodes[1]:
         want = f"{nnodes[0]}" if nnodes[0] == nnodes[1] else f"{nnodes[0]}:{nnodes[1]}"
@@ -440,7 +670,9 @@ def _check_launcher(spec: LaunchSpec, launcher: Launcher, result: CheckResult) -
             problem=("Rendezvous waits for --nnodes nodes to join. With the wrong count, "
                      "the job either hangs until the rendezvous timeout or starts with "
                      "nodes left out."),
-            fix="Use --nnodes=$SLURM_NNODES so the two can't drift apart.",
+            fix=("Use --nnodes=$SLURM_NNODES so the two can't drift apart."
+                 if spec.source == "slurm" else
+                 f"Use --nnodes={nodes} to match the number of pods."),
         )
 
     # FPL002 — processes per node vs GPUs per node
@@ -499,10 +731,7 @@ def _check_launcher(spec: LaunchSpec, launcher: Launcher, result: CheckResult) -
                 title="No rendezvous endpoint on a multi-node job",
                 problem=("Without --rdzv_endpoint or --master_addr each node looks for the "
                          "rendezvous on its own localhost and waits forever for the others."),
-                fix=textwrap.dedent("""\
-                    export MASTER_ADDR=$(scontrol show hostnames $SLURM_JOB_NODELIST | head -n 1)
-                    srun torchrun --nnodes=$SLURM_NNODES --nproc_per_node=gpu \\
-                        --rdzv_backend=c10d --rdzv_endpoint=$MASTER_ADDR:29500 train.py"""),
+                fix=FIX_ENDPOINT[spec.source],
             )
         node_rank = opts.get("node_rank")
         if node_rank is not None and node_rank != PER_PROCESS and as_int(node_rank) is not None:
@@ -511,7 +740,8 @@ def _check_launcher(spec: LaunchSpec, launcher: Launcher, result: CheckResult) -
                 title=f"--node_rank={node_rank} is the same on every node",
                 problem=("Every node claims the same node rank, so ranks collide and "
                          "rendezvous fails."),
-                fix="Use --node_rank=$SLURM_NODEID, or drop it and use --rdzv_backend=c10d.",
+                fix=(f"Use --node_rank=${NODE_INDEX_VAR[spec.source]}, or drop it and use "
+                     "--rdzv_backend=c10d."),
             )
 
     if nnodes and nproc and nnodes[0] == nnodes[1]:
@@ -534,7 +764,7 @@ def _check_env_overrides(spec: LaunchSpec, world: Optional[int], result: CheckRe
                      "this value outside them sees the wrong number."
                      if torchrun else
                      "init_process_group waits for WORLD_SIZE ranks that will never all exist."),
-            fix="Don't hard-code it. Let torchrun set it, or derive it from SLURM_NTASKS.",
+            fix="Don't hard-code it. Let torchrun (or srun) set it.",
         )
     rank = spec.env.get("RANK")
     if multi and rank is not None and rank != PER_PROCESS and as_int(rank) is not None:
@@ -542,7 +772,7 @@ def _check_env_overrides(spec: LaunchSpec, world: Optional[int], result: CheckRe
             rule_id="FPL005", severity="ERROR", line=spec.env_lines.get("RANK"),
             title=f"RANK={rank} is exported for the whole job",
             problem="Every node and process inherits the same RANK, so they collide.",
-            fix="Remove it. torchrun sets RANK per process (or use $SLURM_PROCID with srun).",
+            fix="Remove it. torchrun sets RANK for each process it starts.",
         )
 
 
@@ -550,12 +780,22 @@ def _check_env_overrides(spec: LaunchSpec, world: Optional[int], result: CheckRe
 # CLI
 # ---------------------------------------------------------------------------
 
+def load_specs(path: Path) -> list[LaunchSpec]:
+    """A SLURM script holds one job; a manifest may hold several workloads."""
+    if path.suffix in {".yaml", ".yml"}:
+        return parse_k8s_manifest(path.read_text())
+    return [parse_slurm_script(path.read_text())]
+
+
 def load_spec(path: Path) -> LaunchSpec:
-    return parse_slurm_script(path.read_text())
+    return load_specs(path)[0]
 
 
 def summarize(spec: LaunchSpec) -> str:
-    parts = [f"{spec.nodes or '?'} node(s)", f"{spec.gpus_per_node or '?'} GPU(s)/node"]
+    unit = "pod(s)" if spec.source == "k8s" else "node(s)"
+    parts = [f"{spec.nodes or '?'} {unit}", f"{spec.gpus_per_node or '?'} GPU(s)/{unit[:-3]}"]
+    if spec.name:
+        parts.insert(0, spec.name)
     for l in spec.launchers:
         parts.append(f"line {l.line}: {'srun ' if l.srun else ''}{l.kind}")
     return "  ·  ".join(parts)
@@ -571,7 +811,8 @@ def main():
               ./firing_pin_launch.py job.sbatch --json
         """),
     )
-    parser.add_argument("file", type=Path, help="SLURM batch script")
+    parser.add_argument("file", type=Path,
+                        help="SLURM batch script, or Kubernetes Job / PyTorchJob YAML")
     parser.add_argument("--json", action="store_true", help="Output as JSON")
     args = parser.parse_args()
 
@@ -579,13 +820,18 @@ def main():
         print(f"Error: file not found: {args.file}", file=sys.stderr)
         sys.exit(1)
 
-    spec = load_spec(args.file)
-    result = check_launch(spec)
-    if args.json:
-        print(format_json(args.file, result))
-    else:
-        print(f"\n{summarize(spec)}")
-        print(format_terminal(args.file, result))
+    specs = load_specs(args.file)
+    if not specs:
+        print("No Job or PyTorchJob found in the manifest.", file=sys.stderr)
+        sys.exit(1)
+    for spec in specs:
+        result = check_launch(spec)
+        label = Path(f"{args.file} [{spec.name}]") if spec.name else args.file
+        if args.json:
+            print(format_json(label, result))
+        else:
+            print(f"\n{summarize(spec)}")
+            print(format_terminal(label, result))
     sys.exit(0)
 
 
