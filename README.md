@@ -9,6 +9,7 @@ on your laptop instead of after an hour in the queue.
 | `firing_pin.py` | anywhere, reads your script | Fine-tuning mistakes in the training code itself (FP32 loads, missing QLoRA setup, dtype conflicts, …) |
 | `firing_pin_launch.py` | anywhere, reads your job file | Multi-node launch mistakes: world size, rank and GPU-count mismatches between `#SBATCH` and `torchrun` |
 | `firing_pin_env.py` | the GPU node | Broken CUDA/PyTorch installs, missing packages, SLURM GPU mismatches, models that won't fit in VRAM |
+| `firing_pin_nccl.py` | every rank of the job | Nodes that can't reach each other: one real all-reduce across all ranks, with a timeout instead of a hang |
 
 Each is a single file of standard-library Python. The node probe also imports
 the `torch` your job already uses.
@@ -91,6 +92,36 @@ checks that `MASTER_ADDR` / `MASTER_PORT` are set.
 With `--model-size`, it estimates weights + LoRA adapters + AdamW states +
 activations and compares the total with the node's VRAM.
 
+## Collective smoke test
+
+`firing_pin_env.py` only checks that NCCL is installed. `firing_pin_nccl.py`
+checks that it works across your nodes: launch it exactly the way you launch
+training, as the step before it.
+
+```
+srun torchrun --nnodes=$SLURM_NNODES --nproc_per_node=gpu \
+    --rdzv_backend=c10d --rdzv_endpoint=$MASTER_ADDR:29500 \
+    firing_pin_nccl.py --expect-world-size 8 || exit 1
+
+srun torchrun ... train.py
+```
+
+It also runs under plain `srun python3 firing_pin_nccl.py` (one task per GPU,
+with `MASTER_ADDR` / `MASTER_PORT` exported). Each rank:
+
+1. joins the process group,
+2. all-reduces `rank + 1` and checks every rank got `n(n+1)/2`,
+3. reports its host, local rank and GPU, so rank 0 can spot uneven nodes, gaps
+   in local ranks, or two ranks on one GPU,
+4. times a 64 MB all-reduce (`--size-mb`, `0` to skip) and reports bus
+   bandwidth the way nccl-tests does, `algbw × 2(n-1)/n`.
+
+NCCL hangs rather than failing, so every stage runs under a watchdog
+(`--timeout`, default 120 s). A rank that waits too long prints which stage it
+was stuck in, with the usual causes, and exits 2. Exit codes: 0 pass, 1 a check
+failed, 2 timeout. `--backend gloo` runs the same test on CPU, which is how the
+test suite exercises it.
+
 ## Limits
 
 - The launch checker reads the job file, not the cluster. It can't tell
@@ -98,6 +129,9 @@ activations and compares the total with the node's VRAM.
   resolve (say `--nnodes=$(my_script)`) are reported rather than guessed.
 - The linter is heuristic. Several rules match on source text, so a rule can
   fire on a comment or miss a pattern spread across modules.
+- The collective test is tested on CPU with gloo across local processes. The
+  NCCL path is the same code with `cuda` tensors, but it needs a real
+  multi-GPU, multi-node allocation to exercise fully.
 - The memory estimate is a floor (batch size 1, sequence length 512), not a
   profile.
 - Both tools are advisory and exit 0.
@@ -108,4 +142,6 @@ activations and compares the total with the node's VRAM.
 python3 -m pytest
 ```
 
-The tests run without a GPU: the probe tests swap in a fake `torch` module.
+The tests run without a GPU: the probe tests swap in a fake `torch` module,
+and the collective tests run 2 to 4 gloo processes on CPU (skipped if `torch`
+isn't installed).
