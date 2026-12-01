@@ -4,11 +4,10 @@ Pre-flight checks for PyTorch / Hugging Face training jobs. Run it before you
 submit to the cluster, so a job that was never going to work fails in seconds
 on your laptop instead of after an hour in the queue.
 
-Firing Pin has two parts:
-
 | Tool | Runs on | What it catches |
 |---|---|---|
 | `firing_pin.py` | anywhere, reads your script | Fine-tuning mistakes in the training code itself (FP32 loads, missing QLoRA setup, dtype conflicts, …) |
+| `firing_pin_launch.py` | anywhere, reads your job file | Multi-node launch mistakes: world size, rank and GPU-count mismatches between `#SBATCH` and `torchrun` |
 | `firing_pin_env.py` | the GPU node | Broken CUDA/PyTorch installs, missing packages, SLURM GPU mismatches, models that won't fit in VRAM |
 
 Each is a single file of standard-library Python. The node probe also imports
@@ -40,6 +39,38 @@ magics stripped) with `ast` and never runs it.
 | FP010 | error | 4-bit config without `prepare_model_for_kbit_training()` |
 | FP011 | warning | No random seed set |
 | FP012 | warning | `model.eval()` with no `no_grad` / `inference_mode` |
+| FP013 | error | GPU chosen by global `RANK` / `get_rank()` instead of `LOCAL_RANK` (breaks on the second node) |
+
+## Launch config checker
+
+```
+./firing_pin_launch.py job.sbatch
+./firing_pin_launch.py job.sbatch --json
+```
+
+Reads the `#SBATCH` header (stopping at the first command, as `sbatch` does),
+expands the SLURM variables and `$((...))` arithmetic it can resolve, and finds
+each `torchrun`, `python -m torch.distributed.run` or `srun python` line. From
+that it works out how many nodes, processes and GPUs the job really gets.
+
+| Rule | Severity | Flags |
+|---|---|---|
+| FPL000 | warning | No launch command found |
+| FPL001 | error | `torchrun --nnodes` doesn't match the nodes allocated |
+| FPL002 | error / warning | More processes per node than GPUs (error), or GPUs left idle (warning) |
+| FPL003 | error | Multi-node job runs `torchrun` without `srun`, so only the first node starts it |
+| FPL004 | error | `srun` starts several `torchrun` copies per node, multiplying the world size |
+| FPL005 | error / warning | `WORLD_SIZE` or `RANK` hard-coded in the job file |
+| FPL006 | error | Multi-node job with no rendezvous endpoint, or with `--standalone` |
+| FPL007 | error | Constant `--node_rank` on a multi-node job |
+| FPL009 | warning | Deprecated `torch.distributed.launch` |
+
+`examples/` has a broken two-node script and its fixed version:
+
+```
+./firing_pin_launch.py examples/multinode_broken.sbatch   # 6 errors
+./firing_pin_launch.py examples/multinode_good.sbatch     # clean
+```
 
 ## Node probe
 
@@ -62,6 +93,9 @@ activations and compares the total with the node's VRAM.
 
 ## Limits
 
+- The launch checker reads the job file, not the cluster. It can't tell
+  whether a partition really has the GPUs you asked for, and values it can't
+  resolve (say `--nnodes=$(my_script)`) are reported rather than guessed.
 - The linter is heuristic. Several rules match on source text, so a rule can
   fire on a comment or miss a pattern spread across modules.
 - The memory estimate is a floor (batch size 1, sequence length 512), not a

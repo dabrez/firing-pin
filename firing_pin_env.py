@@ -334,6 +334,19 @@ def probe_packages(section: Section):
         )
 
 
+def slurm_gpu_count(environ) -> Optional[int]:
+    """GPUs SLURM gave this node: SLURM_GPUS_ON_NODE is a count,
+    SLURM_STEP_GPUS / SLURM_JOB_GPUS are comma-separated GPU indices."""
+    count = environ.get("SLURM_GPUS_ON_NODE")
+    if count and count.isdigit():
+        return int(count)
+    for var in ("SLURM_STEP_GPUS", "SLURM_JOB_GPUS"):
+        ids = environ.get(var)
+        if ids:
+            return len([i for i in ids.split(",") if i.strip()])
+    return None
+
+
 # ---------------------------------------------------------------------------
 # Probe: multi-GPU / distributed
 # ---------------------------------------------------------------------------
@@ -364,33 +377,23 @@ def probe_multi_gpu(section: Section):
                     message=f"Running inside SLURM job {slurm_job}")
 
         # Compare allocated vs visible GPU count
-        slurm_gpus_str = (
-            os.environ.get("SLURM_GPUS_ON_NODE")
-            or os.environ.get("SLURM_STEP_GPUS", "").replace(",", " ").split().__len__() and
-               os.environ.get("SLURM_STEP_GPUS")
-            or None
-        )
+        slurm_gpus = slurm_gpu_count(os.environ)
         actual_gpus = torch.cuda.device_count()
 
-        if slurm_gpus_str is not None:
-            try:
-                slurm_gpus = int(slurm_gpus_str)
-                if slurm_gpus != actual_gpus:
-                    section.add(
-                        name    = "SLURM GPU count",
-                        status  = "WARN",
-                        message = (f"SLURM allocated {slurm_gpus} GPU(s) "
-                                   f"but torch sees {actual_gpus}"),
-                        fix     = "Check #SBATCH --gres=gpu:N and CUDA_VISIBLE_DEVICES.",
-                    )
-                else:
-                    section.add(
-                        name    = "SLURM GPU count",
-                        status  = "OK",
-                        message = f"{slurm_gpus} GPU(s) allocated by SLURM, {actual_gpus} visible to torch",
-                    )
-            except (ValueError, TypeError):
-                pass
+        if slurm_gpus is not None and slurm_gpus != actual_gpus:
+            section.add(
+                name    = "SLURM GPU count",
+                status  = "WARN",
+                message = (f"SLURM allocated {slurm_gpus} GPU(s) "
+                           f"but torch sees {actual_gpus}"),
+                fix     = "Check #SBATCH --gres=gpu:N and CUDA_VISIBLE_DEVICES.",
+            )
+        elif slurm_gpus is not None:
+            section.add(
+                name    = "SLURM GPU count",
+                status  = "OK",
+                message = f"{slurm_gpus} GPU(s) allocated by SLURM, {actual_gpus} visible to torch",
+            )
 
         # Multi-node env vars
         master_addr = os.environ.get("MASTER_ADDR")

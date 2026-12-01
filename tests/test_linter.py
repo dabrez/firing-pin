@@ -88,3 +88,23 @@ def test_json_output_shape(tmp_path):
     out = json.loads(fp.format_json(tmp_path / "t.py", fp.run_checks('torch.load("x")')))
     assert out["warnings"] >= 1
     assert {"rule_id", "severity", "line", "title", "problem", "fix"} <= out["violations"][0].keys()
+
+
+@pytest.mark.parametrize("snippet", [
+    'rank = int(os.environ["RANK"])\ntorch.cuda.set_device(rank)',
+    'torch.cuda.set_device(int(os.getenv("RANK")))',
+    'model.to(dist.get_rank())',
+    'device = torch.device(f"cuda:{int(os.environ.get(\'RANK\', 0))}")',
+    'model.cuda(dist.get_rank())',
+])
+def test_fp013_device_from_global_rank(snippet):
+    assert "FP013" in rule_ids(snippet)
+
+
+@pytest.mark.parametrize("snippet", [
+    'local_rank = int(os.environ["LOCAL_RANK"])\ntorch.cuda.set_device(local_rank)',
+    'rank = dist.get_rank()\nif rank == 0:\n    model.to("cuda")',
+    'x.to(torch.bfloat16)',
+])
+def test_fp013_quiet_on_local_rank(snippet):
+    assert "FP013" not in rule_ids(snippet)

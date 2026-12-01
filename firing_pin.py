@@ -631,6 +631,67 @@ def check_eval_without_no_grad(tree: ast.AST, result: CheckResult):
         )
 
 
+def _reads_global_rank(node: ast.AST) -> bool:
+    """True if the expression reads the global rank: os.environ["RANK"],
+    os.getenv("RANK"), os.environ.get("RANK") or dist.get_rank()."""
+    for n in ast.walk(node):
+        if isinstance(n, ast.Subscript) and get_string_value(n.slice) == "RANK":
+            return True
+        if isinstance(n, ast.Call):
+            fn = n.func
+            if (isinstance(fn, ast.Attribute) and fn.attr in ("getenv", "get")
+                    and n.args and get_string_value(n.args[0]) == "RANK"):
+                return True
+            if isinstance(fn, (ast.Attribute, ast.Name)) and is_name_or_attr(fn, "get_rank") \
+                    and not n.args:
+                return True
+    return False
+
+
+def check_device_from_global_rank(tree: ast.AST, result: CheckResult):
+    """
+    FP013 — GPU index taken from the global rank instead of LOCAL_RANK.
+    Works on one node, then fails with 'invalid device ordinal' on the second.
+    """
+    # Names assigned from the global rank, e.g. rank = int(os.environ["RANK"])
+    rank_names = {
+        t.id
+        for n in ast.walk(tree) if isinstance(n, ast.Assign) and _reads_global_rank(n.value)
+        for t in n.targets if isinstance(t, ast.Name)
+    }
+
+    def uses_rank(expr: ast.AST) -> bool:
+        return _reads_global_rank(expr) or any(
+            isinstance(n, ast.Name) and n.id in rank_names for n in ast.walk(expr))
+
+    for call in find_calls(tree, {"set_device", "device", "to", "cuda"}):
+        fn = call.func
+        if isinstance(fn, ast.Attribute) and fn.attr == "device" and not (
+                isinstance(fn.value, ast.Name) and fn.value.id == "torch"):
+            continue    # only torch.device(...)
+        args = list(call.args) + [kw.value for kw in call.keywords if kw.arg == "device"]
+        if not any(uses_rank(a) for a in args):
+            continue
+        result.add(
+            rule_id  = "FP013",
+            severity = "ERROR",
+            line     = call.lineno,
+            title    = "GPU picked by global RANK instead of LOCAL_RANK",
+            problem  = (
+                "RANK counts processes across all nodes, so on the second node it runs "
+                "past the GPUs that node has (rank 8 on a 4-GPU node) and CUDA fails with "
+                "'invalid device ordinal'. It works on one node, which is why it slips "
+                "through testing."
+            ),
+            fix      = textwrap.dedent("""\
+                Index GPUs by the process's rank on its own node:
+
+                    local_rank = int(os.environ["LOCAL_RANK"])
+                    torch.cuda.set_device(local_rank)
+                    model.to(f"cuda:{local_rank}")"""),
+        )
+
+
 # ---------------------------------------------------------------------------
 # Rule registry
 # ---------------------------------------------------------------------------
@@ -648,6 +709,7 @@ RULES = [
     check_qlora_prepare_missing,
     check_no_manual_seed,
     check_eval_without_no_grad,
+    check_device_from_global_rank,
 ]
 
 
