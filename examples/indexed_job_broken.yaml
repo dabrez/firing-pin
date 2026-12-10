@@ -1,0 +1,20 @@
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: llama-ft
+spec:
+  parallelism: 2
+  completions: 2
+  template:
+    spec:
+      restartPolicy: Never
+      containers:
+        - name: trainer
+          image: pytorch/pytorch:latest
+          env:
+            - name: RANK
+              value: "0"
+          command: ["torchrun", "--nnodes=1", "--nproc_per_node=4", "train.py"]
+          resources:
+            limits:
+              nvidia.com/gpu: 2
